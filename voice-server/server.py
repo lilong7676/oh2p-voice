@@ -43,6 +43,7 @@ PREROLL_SEC = 0.5
 CHIME_CMD = "aplay -D default /data/open-xiaoai/chime.wav"
 CHIME_MUTE = 0.7
 WAIT_TIMEOUT = 12.0
+VERBOSE = os.environ.get("XIAOAI_VERBOSE") == "1"
 CONTINUE_TIMEOUT = 8.0   # 半句话后等用户继续的时限
 FRAGMENT_CUES = ("然后", "那个", "就是", "还有", "而且", "帮我", "想问", "请问", "再帮", "嗯", "呃")
 
@@ -309,7 +310,8 @@ class Session:
         text = transcribe(audio)
         if not text:
             return
-        print(f"[听到] {text} ({audio.size / SAMPLE_RATE:.1f}s)", flush=True)
+        if VERBOSE:
+            print(f"[听到] {text} ({audio.size / SAMPLE_RATE:.1f}s)", flush=True)
 
         if self.mode == "continuing":
             await self.handle_query(text)
@@ -323,6 +325,7 @@ class Session:
         hit, rest = match_wake(text)
         if not hit:
             return
+        print(f"[听到] {text} ({audio.size / SAMPLE_RATE:.1f}s)", flush=True)
 
         print(f"[唤醒] {text}", flush=True)
         await self.ws.send(make_request("run_shell", CHIME_CMD))

@@ -114,8 +114,9 @@ ssh root@音箱 'echo "ws://你的主机IP:4399" > /data/open-xiaoai/server.txt'
 
 # 开机脚本 + 提示音
 scp device/init.sh root@音箱:/data/init.sh
+scp device/say.sh root@音箱:/data/open-xiaoai/say.sh
 scp device/chime.wav root@音箱:/data/open-xiaoai/chime.wav
-ssh root@音箱 'chmod +x /data/open-xiaoai/client /data/init.sh'
+ssh root@音箱 'chmod +x /data/open-xiaoai/client /data/open-xiaoai/say.sh /data/init.sh'
 ```
 
 重启音箱，然后说「小爱同学，召唤小志，现在几点了」。
@@ -124,7 +125,7 @@ ssh root@音箱 'chmod +x /data/open-xiaoai/client /data/init.sh'
 
 ```
 voice-server/   server.py、systemd 单元、requirements
-device/         音箱端 init.sh、提示音
+device/         音箱端 init.sh、say.sh（TTS 音量对齐）、提示音
 scripts/        刷机（aarch64 + qemu）、从备份生成补丁、备份、日志
 docs/           刷机、原生唤醒分析、坑位记录
 ```

@@ -43,6 +43,8 @@ PREROLL_SEC = 0.5
 CHIME_CMD = "aplay -D default /data/open-xiaoai/chime.wav"
 CHIME_MUTE = 0.7
 WAIT_TIMEOUT = 12.0
+CONTINUE_TIMEOUT = 8.0   # 半句话后等用户继续的时限
+FRAGMENT_CUES = ("然后", "那个", "就是", "还有", "而且", "帮我", "想问", "请问", "再帮", "嗯", "呃")
 
 WAKE_WORDS = ["你好小智", "你好小志", "你好小知", "小智小智", "小志小志", "嗨小智"]
 TRIGGER_WORDS = ["召唤小志", "召唤小智"]
@@ -77,7 +79,7 @@ def make_vad():
     c = sherpa_onnx.VadModelConfig()
     c.silero_vad.model = f"{MODEL_DIR}/silero_vad.onnx"
     c.silero_vad.threshold = 0.20
-    c.silero_vad.min_silence_duration = 0.6
+    c.silero_vad.min_silence_duration = 0.9
     c.silero_vad.min_speech_duration = 0.25
     c.silero_vad.window_size = 512
     c.sample_rate = SAMPLE_RATE
@@ -117,6 +119,21 @@ def match_wake(text):
         if i >= 0:
             return True, t[i + len(w):]
     return False, ""
+
+
+def is_fragment(text):
+    """看起来像没说完的半句：太短，或结尾是连接词/语气词"""
+    t = clean(text)
+    if not t:
+        return True
+    if any(t.endswith(c) for c in FRAGMENT_CUES):
+        return True
+    if len(t) <= 3:
+        # 问句/结束语气通常已经说完了
+        if t.endswith(("吗", "呢", "了", "几", "什么", "谁", "哪")):
+            return False
+        return True
+    return False
 
 
 def clean_reply(text):
@@ -200,6 +217,8 @@ class Session:
         self.ring_len = 0
         self.speaking = False
         self.preroll = np.zeros(0, dtype=np.float32)
+        self.pending = ""
+        self.pending_until = 0.0
 
     async def on_audio(self, samples):
         now = time.time()
@@ -244,6 +263,10 @@ class Session:
         if self.mode == "waiting" and time.time() > self.wait_until:
             print("[超时] 只听到唤醒词，没等到下一句", flush=True)
             self.mode = "idle"
+        if self.mode == "continuing" and time.time() > self.pending_until:
+            print(f"[超时] 半句话没有下文，丢弃：{self.pending}", flush=True)
+            self.pending = ""
+            self.mode = "idle"
 
     async def native_takeover(self, text):
         """小爱被唤醒后说了触发词：打断小爱，换成我们接管"""
@@ -259,7 +282,7 @@ class Session:
         await self.ws.send(make_request("run_shell", CHIME_CMD))
         self.mute_until = time.time() + CHIME_MUTE
         if len(rest) >= 2:
-            await self.answer(rest)
+            await self.handle_query(rest)
         else:
             self.mode = "waiting"
             self.wait_until = time.time() + WAIT_TIMEOUT
@@ -288,9 +311,13 @@ class Session:
             return
         print(f"[听到] {text} ({audio.size / SAMPLE_RATE:.1f}s)", flush=True)
 
+        if self.mode == "continuing":
+            await self.handle_query(text)
+            return
+
         if self.mode == "waiting":
             self.mode = "idle"
-            await self.answer(text)
+            await self.handle_query(text)
             return
 
         hit, rest = match_wake(text)
@@ -301,10 +328,25 @@ class Session:
         await self.ws.send(make_request("run_shell", CHIME_CMD))
         self.mute_until = time.time() + CHIME_MUTE
         if len(rest) >= 2:
-            await self.answer(rest)
+            await self.handle_query(rest)
         else:
             self.mode = "waiting"
             self.wait_until = time.time() + WAIT_TIMEOUT
+
+    async def handle_query(self, text):
+        """片段就等用户继续说，完整了才交给 Pi"""
+        if self.pending:
+            text = f"{self.pending}，{text}"
+            self.pending = ""
+        if is_fragment(text):
+            self.pending = text
+            self.pending_until = time.time() + CONTINUE_TIMEOUT
+            self.mode = "continuing"
+            print(f"[片段] 先等用户说完：{text}", flush=True)
+            await self.ws.send(make_request("run_shell", CHIME_CMD))
+            self.mute_until = time.time() + 0.6
+            return
+        await self.answer(text)
 
     async def answer(self, text):
         print(f"[提问] {text}", flush=True)
@@ -324,8 +366,9 @@ class Session:
 
     async def say(self, text, speak_time):
         self.mute_until = time.time() + speak_time
-        safe = text.replace("'", "").replace("\n", " ")
-        await self.ws.send(make_request("run_shell", f"/usr/sbin/tts_play.sh '{safe}'"))
+        # 不用 tts_play.sh：它会自己改软音量，而且比小爱响
+        safe = text.replace("'", "").replace('"', "").replace("\n", " ")
+        await self.ws.send(make_request("run_shell", f"/data/open-xiaoai/say.sh '{safe}'"))
 
 
 async def handle(ws):

@@ -5,7 +5,7 @@
 - 唤醒：小爱原生引擎（最稳），说「小爱同学，召唤小志，现在树莓派内存多少」
 - 识别：Sherpa-ONNX SenseVoice（本地，不联网）
 - 大脑：[Pi](https://pi.dev) coding agent，模型 `deepseek-flash`（关思考）。自带 shell 工具、会话记忆和 MCP，能查状态、写脚本、跑命令
-- 说话：音箱自带 `tts_play.sh`
+- 说话：`device/say.sh` 调用音箱自带 TTS，并把音量压到和小爱一致（`tts_play.sh` 会自己改软音量，偏响）
 
 ## 它是怎么工作的
 

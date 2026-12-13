@@ -12,3 +12,5 @@ __pycache__/
 *.pid
 .DS_Store
 voice-agent/.pi-agent/sessions/
+voice-agent/.pi-agent/auth.json
+voice-agent/.pi-agent/models-store.json

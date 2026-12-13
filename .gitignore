@@ -1,0 +1,13 @@
+.venv/
+models/
+backups/
+work/
+open-xiaoai/
+xiaoai-flash-linux/
+aml-flash-tool/
+amd64-sysroot/
+__pycache__/
+*.pyc
+*.log
+*.pid
+.DS_Store

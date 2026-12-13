@@ -1,0 +1,16 @@
+[Unit]
+Description=Open-XiaoAI local voice server (VAD + ASR + DeepSeek)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lilonglong
+# 改成你自己的路径
+WorkingDirectory=/home/lilonglong/long_git/oh2p-voice/voice-server
+ExecStart=/home/lilonglong/long_git/oh2p-voice/.venv/bin/python /home/lilonglong/long_git/oh2p-voice/voice-server/server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

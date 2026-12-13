@@ -41,14 +41,16 @@ PI_TIMEOUT = float(os.environ.get("PI_TIMEOUT", "60"))
 VAD_GAIN = 12.0
 PREROLL_SEC = 0.5
 CHIME_CMD = "aplay -D default /data/open-xiaoai/chime.wav"
-CHIME_MUTE = 0.7
+CHIME_MUTE = 0.35
 WAIT_TIMEOUT = 12.0
 VERBOSE = os.environ.get("XIAOAI_VERBOSE") == "1"
 CONTINUE_TIMEOUT = 8.0   # 半句话后等用户继续的时限
+CAPTURE_TIMEOUT = 3.0    # 接管后等本地识别补全的基础时限，说话中会自动延长
+UNFINISHED_TAILS = ("是", "叫", "有", "和", "跟", "的", "在", "把", "被", "让", "给", "对", "从", "往", "向", "与", "或", "而", "但", "因为", "所以", "如果", "虽然", "就是", "那个", "然后")
 FRAGMENT_CUES = ("然后", "那个", "就是", "还有", "而且", "帮我", "想问", "请问", "再帮", "嗯", "呃")
 
 WAKE_WORDS = ["你好小智", "你好小志", "你好小知", "小智小智", "小志小志", "嗨小智"]
-TRIGGER_WORDS = ["召唤小志", "召唤小智"]
+TRIGGER_WORDS = ["召唤小志", "召唤小智", "呼叫小智", "呼叫小志"]
 
 AUDIO_CONFIG = {
     "pcm": "noop",
@@ -120,6 +122,46 @@ def match_wake(text):
         if i >= 0:
             return True, t[i + len(w):]
     return False, ""
+
+
+def looks_unfinished(text):
+    """小爱的识别经常在一句话中间就出 final，看结尾判断是不是没说完"""
+    t = clean(text)
+    if not t:
+        return True
+    return any(t.endswith(c) for c in UNFINISHED_TAILS)
+
+
+def strip_wake(text):
+    """去掉本地识别文本开头的唤醒词/触发词，返回后面的内容；没找到返回 None"""
+    raw = text.strip()
+    # 先按标点切开，把开头像唤醒/触发语的短句整段丢掉。
+    # 这样「小爱同学大放小志，我家有两只猫」也能正确切出后半句
+    parts = [p for p in re.split(r"[，,。.!！?？、\s]+", raw) if p]
+    dropped = False
+    while len(parts) > 1:
+        p = clean(parts[0])
+        if len(p) <= 15 and any(w in p for w in ("小爱", "同学", "召唤", "呼叫")):
+            parts.pop(0)
+            dropped = True
+        else:
+            break
+    if dropped and parts:
+        return "，".join(parts)
+
+    t = clean(raw)
+    best = -1
+    for w in WAKE_WORDS + TRIGGER_WORDS:
+        i = t.rfind(w)
+        if i >= 0:
+            best = max(best, i + len(w))
+    if best < 0:
+        # 名字一般还能听对：「召唤小智」->「大放小志」
+        for w in ("小志", "小智", "小知"):
+            i = t.find(w)
+            if 0 <= i <= 12 and ("小爱" in t[:i] or "同学" in t[:i]):
+                best = max(best, i + len(w))
+    return t[best:] if best >= 0 else None
 
 
 def is_fragment(text):
@@ -220,6 +262,9 @@ class Session:
         self.preroll = np.zeros(0, dtype=np.float32)
         self.pending = ""
         self.pending_until = 0.0
+        self.last_voice_at = 0.0
+        self.native_rest = ""
+        self.capture_until = 0.0
 
     async def on_audio(self, samples):
         now = time.time()
@@ -227,7 +272,10 @@ class Session:
             return
 
         self.chunks += 1
-        self.pk = max(self.pk, float(np.max(np.abs(samples))))
+        peak = float(np.max(np.abs(samples)))
+        self.pk = max(self.pk, peak)
+        if peak > 0.02:
+            self.last_voice_at = now
         if self.chunks % 1000 == 0:
             print(f"[音量] 30 秒内峰值 {self.pk:.4f} 模式={self.mode}", flush=True)
             self.pk = 0.0
@@ -268,6 +316,16 @@ class Session:
             print(f"[超时] 半句话没有下文，丢弃：{self.pending}", flush=True)
             self.pending = ""
             self.mode = "idle"
+        if self.mode == "capturing":
+            if self.speaking or now - self.last_voice_at < 0.8:
+                self.capture_until = now + 1.5
+            elif now > self.capture_until:
+                rest = self.native_rest
+                self.native_rest = ""
+                self.mode = "idle"
+                print(f"[超时] 本地没补全，退回小爱的识别：{rest or '(无)'}", flush=True)
+                if rest:
+                    await self.handle_query(rest)
 
     async def native_takeover(self, text):
         """小爱被唤醒后说了触发词：打断小爱，换成我们接管"""
@@ -279,7 +337,18 @@ class Session:
                 rest = t[i + len(w):]
                 break
         print(f"[接管] 小爱听到触发词，剩余：{rest or '(无)'}", flush=True)
+        now = time.time()
+        # 小爱按短指令断句，经常在句子中间就出 final。用户还在说、或这句明显没说完时，
+        # 先别答，等本地 ASR 把整句收全，否则一开口就会把后半句静音吃掉
+        still_talking = self.speaking or now - self.last_voice_at < 0.3
+        wait_local = still_talking or (bool(rest) and looks_unfinished(rest))
         await self.suppress_xiaoai()
+        if wait_local:
+            self.native_rest = rest
+            self.mode = "capturing"
+            self.capture_until = time.time() + CAPTURE_TIMEOUT
+            print("[接管] 这句还没说完，等本地识别补全", flush=True)
+            return
         await self.ws.send(make_request("run_shell", CHIME_CMD))
         self.mute_until = time.time() + CHIME_MUTE
         if len(rest) >= 2:
@@ -313,6 +382,23 @@ class Session:
         if VERBOSE:
             print(f"[听到] {text} ({audio.size / SAMPLE_RATE:.1f}s)", flush=True)
 
+        if self.mode == "capturing":
+            rest = strip_wake(text)
+            if rest is None:
+                rest = self.native_rest
+                print("[接管] 本地没听到触发词，退回小爱的识别", flush=True)
+            self.native_rest = ""
+            self.mode = "idle"
+            print(f"[接管-补全] {rest or '(无)'}", flush=True)
+            await self.ws.send(make_request("run_shell", CHIME_CMD))
+            self.mute_until = time.time() + CHIME_MUTE
+            if len(clean(rest or "")) >= 2:
+                await self.handle_query(rest, ack=False)
+            else:
+                self.mode = "waiting"
+                self.wait_until = time.time() + WAIT_TIMEOUT
+            return
+
         if self.mode == "continuing":
             await self.handle_query(text)
             return
@@ -336,7 +422,7 @@ class Session:
             self.mode = "waiting"
             self.wait_until = time.time() + WAIT_TIMEOUT
 
-    async def handle_query(self, text):
+    async def handle_query(self, text, ack=True):
         """片段就等用户继续说，完整了才交给 Pi"""
         if self.pending:
             text = f"{self.pending}，{text}"
@@ -346,8 +432,9 @@ class Session:
             self.pending_until = time.time() + CONTINUE_TIMEOUT
             self.mode = "continuing"
             print(f"[片段] 先等用户说完：{text}", flush=True)
-            await self.ws.send(make_request("run_shell", CHIME_CMD))
-            self.mute_until = time.time() + 0.6
+            if ack:
+                await self.ws.send(make_request("run_shell", CHIME_CMD))
+                self.mute_until = time.time() + 0.6
             return
         await self.answer(text)
 

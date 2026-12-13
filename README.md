@@ -2,11 +2,10 @@
 
 给小米智能音箱 Pro（OH2P）加一个自己的语音助手：**唤醒用小爱原生的**，识别和对话跑在家里的 Linux 主机上，回答用音箱自己的 TTS。
 
-- 唤醒：小爱原生引擎（最稳），说「小爱同学，召唤小志，今天天气怎么样」
+- 唤醒：小爱原生引擎（最稳），说「小爱同学，召唤小志，现在树莓派内存多少」
 - 识别：Sherpa-ONNX SenseVoice（本地，不联网）
-- 对话：DeepSeek `deepseek-flash`（关掉思考模式，0.3~1 秒出答案）
+- 大脑：[Pi](https://pi.dev) coding agent，模型 `deepseek-flash`（关思考）。自带 shell 工具、会话记忆和 MCP，能查状态、写脚本、跑命令
 - 说话：音箱自带 `tts_play.sh`
-- 天气：open-meteo，免费无需 key
 
 ## 它是怎么工作的
 
@@ -21,8 +20,7 @@
                               ├─ Silero VAD 断句
                               ├─ SenseVoice 识别
                               ├─ 触发词匹配「召唤小智 / 小志」
-                              ├─ open-meteo 天气
-                              └─ DeepSeek 对话
+                              └─ pi --print --session-id voice "问题"
         ◀── run_shell ────────┘
             停小爱播放 → 重启 mico_aivs_lab 取消这轮 → 提示音 → tts_play.sh
 ```
@@ -32,7 +30,7 @@
 ## 前提
 
 - 一台已经刷好 Open-XiaoAI 补丁、能 SSH 的 OH2P（刷机见 [docs/flashing.md](docs/flashing.md)）
-- 一台常开的 Linux 主机（我用的是树莓派 5）
+- 一台常开的 Linux 主机（我用的是树莓派 5），Node.js 22.19+
 - 一个 DeepSeek API key（`platform.deepseek.com`）
 
 ## 快速开始
@@ -56,12 +54,19 @@ unzip -j models.zip silero_vad.onnx
 rm models.zip
 ```
 
-### 2. Python 环境
+### 2. Python 环境 + Pi
 
 ```bash
 python3 -m venv .venv
 ./.venv/bin/pip install -r voice-server/requirements.txt
+
+# Pi（自带工具、会话记忆、MCP）
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 ```
+
+Pi 的默认路径是 `~/.local/node/bin/pi`，不在 PATH 里的话启动服务时用 `PI_BIN` 指定。
+
+语音风格和人设写在 `voice-agent/.pi-agent/APPEND_SYSTEM.md`，会话固定为 `voice`（存在于 `voice-agent/.pi-agent/sessions/`，删掉就是清空记忆）。
 
 ### 3. DeepSeek key
 
@@ -79,7 +84,7 @@ chmod 600 ~/.config/deepseek/api_key
 |---|---|
 | 本地唤醒词 | `WAKE_WORDS` |
 | 小爱触发词 | `TRIGGER_WORDS` |
-| 天气位置 | `WEATHER_PLACE` / `WEATHER_LAT` / `WEATHER_LON` |
+| Pi 路径 / 会话 / 模型 | `PI_BIN` / `PI_SESSION` / `PI_MODEL`（环境变量） |
 
 ### 5. 启动服务
 
@@ -131,6 +136,8 @@ docs/           刷机、原生唤醒分析、坑位记录
 - 没有连续对话，一问一唤醒
 - 没接原厂 AEC 增强音频，远场一般
 - SenseVoice 在低信噪比下会重复句首，代码里做了折叠
+- Pi 以启动用户的权限跑，没有内置沙箱；语音触发等于屋里任何人都能让它执行命令，介意的话套 Docker
+- 会话会一直累积，聊多了需要手动清理（删 `voice-agent/.pi-agent/sessions/`）
 
 ## 参考与致谢
 

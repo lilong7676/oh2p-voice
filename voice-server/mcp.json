@@ -1,0 +1,6 @@
+{
+  "servers": {
+    "pi": { "script": "mcp-servers/pi_status.py" },
+    "py": { "script": "mcp-servers/py_exec.py" }
+  }
+}

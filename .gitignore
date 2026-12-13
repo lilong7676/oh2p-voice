@@ -11,3 +11,4 @@ __pycache__/
 *.log
 *.pid
 .DS_Store
+voice-agent/.pi-agent/sessions/

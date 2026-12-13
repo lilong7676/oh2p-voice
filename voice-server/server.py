@@ -1,25 +1,23 @@
 #!/usr/bin/env python3
-"""本地服务端：小爱音箱 client 录音流 -> 本地 VAD/ASR 唤醒 -> DeepSeek 对话 -> 音箱 TTS。
-
-唤醒方式：不用 KWS 小模型，直接 VAD 断句 + SenseVoice 识别，匹配唤醒词文本。
-这样「你好小智，今天天气怎么样」一句话就能直接进对话，不用分两步。
+"""小志：小爱音箱的语音助手服务端。
 
 链路：
   client 麦克风 -> ws -> Silero VAD（断句）-> SenseVoice（识别）
-    -> 文本里出现唤醒词 -> DeepSeek chat（关闭思考）-> tts_play.sh 播放
+    -> 唤醒判定（小爱原生触发词 / 本地「你好小智」）-> Pi agent -> tts_play.sh
+
+大脑是 Pi（pi coding agent），它自带工具、会话记忆和 MCP：
+  pi --print --session-id voice ... "<问题>"
 """
 
 import asyncio
-import datetime
 import json
 import os
 import re
 import sys
-from collections import deque
 import time
 import uuid
+from collections import deque
 
-import httpx
 import numpy as np
 import sherpa_onnx
 import websockets
@@ -32,78 +30,22 @@ API_KEY_FILE = os.environ.get(
 )
 SAMPLE_RATE = 16000
 
+# ---- Pi agent ----
+PI_BIN = os.environ.get("PI_BIN", os.path.expanduser("~/.local/node/bin/pi"))
+PI_CWD = os.path.join(BASE_DIR, "voice-agent")
+PI_AGENT_DIR = os.path.join(PI_CWD, ".pi-agent")
+PI_SESSION = os.environ.get("PI_SESSION", "voice")
+PI_MODEL = os.environ.get("PI_MODEL", "deepseek/deepseek-flash")
+PI_TIMEOUT = float(os.environ.get("PI_TIMEOUT", "60"))
+
 VAD_GAIN = 12.0
-PREROLL_SEC = 0.5   # 段前补一段音频，避免句首轻声被 VAD 切掉
+PREROLL_SEC = 0.5
 CHIME_CMD = "aplay -D default /data/open-xiaoai/chime.wav"
 CHIME_MUTE = 0.7
-WAIT_TIMEOUT = 12.0  # 只说了唤醒词时，等下一句的时限
-
-WEATHER_KEYWORDS = ["天气", "下雨", "带伞", "温度", "气温", "冷不冷", "热不热", "几度", "风大"]
-WEATHER_PLACE = "深圳宝安"
-WEATHER_LAT, WEATHER_LON = 22.56, 113.88  # 小爱自己报的位置：广东深圳宝安
-
-WMO = {
-    0: "晴", 1: "晴间多云", 2: "多云", 3: "阴",
-    45: "雾", 48: "雾凇",
-    51: "小毛毛雨", 53: "毛毛雨", 55: "大毛毛雨",
-    56: "冻毛毛雨", 57: "强冻毛毛雨",
-    61: "小雨", 63: "中雨", 65: "大雨",
-    66: "冻雨", 67: "强冻雨",
-    71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒",
-    80: "阵雨", 81: "强阵雨", 82: "暴雨",
-    85: "阵雪", 86: "强阵雪",
-    95: "雷暴", 96: "雷暴伴冰雹", 99: "强雷暴伴冰雹",
-}
-
-_weather_cache = {"at": 0.0, "text": ""}
-
-
-async def weather_context():
-    now = time.time()
-    if now - _weather_cache["at"] < 600 and _weather_cache["text"]:
-        return _weather_cache["text"]
-    try:
-        r = await http.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": WEATHER_LAT,
-                "longitude": WEATHER_LON,
-                "current": "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m",
-                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-                "timezone": "Asia/Shanghai",
-                "forecast_days": 2,
-            },
-            timeout=12,
-        )
-        r.raise_for_status()
-        j = r.json()
-        cur = j["current"]
-        d = j["daily"]
-        text = (
-            f"{WEATHER_PLACE}实时：{WMO.get(cur['weather_code'], '未知')}，"
-            f"{cur['temperature_2m']:.0f}°C，湿度 {cur['relative_humidity_2m']:.0f}%，"
-            f"风速 {cur['wind_speed_10m']:.0f} km/h。"
-            f"今天：{d['temperature_2m_min'][0]:.0f}~{d['temperature_2m_max'][0]:.0f}°C，"
-            f"{WMO.get(d['weather_code'][0], '未知')}，降雨概率 {d['precipitation_probability_max'][0]}%。"
-            f"明天：{d['temperature_2m_min'][1]:.0f}~{d['temperature_2m_max'][1]:.0f}°C，"
-            f"{WMO.get(d['weather_code'][1], '未知')}，降雨概率 {d['precipitation_probability_max'][1]}%。"
-        )
-        _weather_cache.update(at=now, text=text)
-        return text
-    except Exception as e:
-        print(f"[天气失败] {e}", flush=True)
-        return ""
+WAIT_TIMEOUT = 12.0
 
 WAKE_WORDS = ["你好小智", "你好小志", "你好小知", "小智小智", "小志小志", "嗨小智"]
-TRIGGER_WORDS = ["召唤小志", "召唤小智"]  # 小爱唤醒后说这个，打断小爱接管
-
-SYSTEM_PROMPT = (
-    "你叫「小志」，是一个装在家里小米智能音箱上的第三方语音助手，由 DeepSeek 的 deepseek-flash 模型驱动，"
-    "不是小米官方的小爱同学，和小米公司没有关系。"
-    "用户是用嘴跟你说话，你的回答会被直接朗读出来：回答要口语、简短，控制在两三句话以内；"
-    "不要用 Markdown、列表、代码块或表情符号；拿不准的事就直说不知道，不要编。"
-    "被问到你是谁、什么模型、谁做的，就照实说是小志、跑在 DeepSeek 的 deepseek-flash 上，不要冒充小米的产品。"
-)
+TRIGGER_WORDS = ["召唤小志", "召唤小智"]
 
 AUDIO_CONFIG = {
     "pcm": "noop",
@@ -117,7 +59,6 @@ AUDIO_CONFIG = {
 PUNCT = re.compile(r"[\s，。！？、,.!?；;：:…··\"'“”‘’()（）\-]+")
 
 API_KEY = os.environ.get("DEEPSEEK_API_KEY") or open(API_KEY_FILE).read().strip()
-http = httpx.AsyncClient(timeout=30)
 
 print("加载 ASR 模型...", flush=True)
 asr = sherpa_onnx.OfflineRecognizer.from_sense_voice(
@@ -128,6 +69,8 @@ asr = sherpa_onnx.OfflineRecognizer.from_sense_voice(
     language="zh",
 )
 print("模型就绪", flush=True)
+
+pi_lock = asyncio.Lock()
 
 
 def make_vad():
@@ -157,18 +100,6 @@ def clean(text):
     return PUNCT.sub("", text)
 
 
-def dedup(t):
-    """SenseVoice 在低信噪比下会把句首重复一遍，这里折叠掉"""
-    for _ in range(2):
-        for k in range(2, 7):
-            if len(t) >= 2 * k and t[:k] == t[k:2 * k]:
-                t = t[k:]
-                break
-        else:
-            break
-    return t
-
-
 def transcribe(audio):
     peak = float(np.max(np.abs(audio))) or 1.0
     a = audio * (0.8 / peak)
@@ -184,31 +115,59 @@ def match_wake(text):
     for w in WAKE_WORDS:
         i = t.find(w)
         if i >= 0:
-            rest = t[i + len(w):]
-            return True, rest
+            return True, t[i + len(w):]
     return False, ""
 
 
-async def chat(history, extra_system=""):
-    sys_text = (
-        SYSTEM_PROMPT
-        + f"\n当前时间：{datetime.datetime.now():%Y-%m-%d %H:%M}（周{'一二三四五六日'[datetime.datetime.now().weekday()]}）"
-    )
-    if extra_system:
-        sys_text += "\n" + extra_system
-    payload = {
-        "model": "deepseek-flash",
-        "messages": [{"role": "system", "content": sys_text}] + history,
-        "thinking": {"type": "disabled"},
-        "max_tokens": 300,
+def clean_reply(text):
+    """把 Pi 的 Markdown 输出压成能直接朗读的一句话"""
+    text = re.sub(r"```.*?```", "", text, flags=re.S)
+    text = re.sub(r"[*#`_>|]+", "", text)
+    text = re.sub(r"^\s*[-•]\s*", "", text, flags=re.M)
+    text = re.sub(r"^\s*\d+[.、)]\s*", "", text, flags=re.M)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:300]
+
+
+async def ask_pi(text):
+    """调用 Pi agent，返回 (回答, 错误信息)"""
+    env = {
+        **os.environ,
+        "PATH": os.path.expanduser("~/.local/node/bin") + ":" + os.environ.get("PATH", ""),
+        "DEEPSEEK_API_KEY": API_KEY,
+        "PI_CODING_AGENT_DIR": PI_AGENT_DIR,
     }
-    r = await http.post(
-        "https://api.deepseek.com/chat/completions",
-        headers={"Authorization": f"Bearer {API_KEY}"},
-        json=payload,
-    )
-    r.raise_for_status()
-    return r.json()["choices"][0]["message"]["content"].strip()
+    args = [
+        PI_BIN,
+        "--print",
+        "--session-id",
+        PI_SESSION,
+        "--model",
+        PI_MODEL,
+        "--thinking",
+        "off",
+        text,
+    ]
+    async with pi_lock:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *args,
+                cwd=PI_CWD,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except Exception as e:
+            return None, f"启动失败: {e}"
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=PI_TIMEOUT)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None, f"超时 {PI_TIMEOUT:.0f}s"
+        if proc.returncode != 0:
+            return None, (err or b"").decode("utf-8", "ignore")[-300:]
+        return out.decode("utf-8", "ignore").strip(), None
 
 
 def parse_instruction(ev):
@@ -232,11 +191,11 @@ class Session:
         self.ws = ws
         self.peer = peer
         self.vad = make_vad()
-        self.mode = "idle"  # idle | waiting（只说了唤醒词，等下一句）
+        self.mode = "idle"
         self.wait_until = 0.0
         self.mute_until = 0.0
         self.chunks = 0
-        self.history = []
+        self.pk = 0.0
         self.ring = deque()
         self.ring_len = 0
         self.speaking = False
@@ -248,9 +207,9 @@ class Session:
             return
 
         self.chunks += 1
-        self.pk = max(getattr(self, "pk", 0.0), float(np.max(np.abs(samples))))
+        self.pk = max(self.pk, float(np.max(np.abs(samples))))
         if self.chunks % 1000 == 0:
-            print(f"[音量] 3 秒内峰值 {self.pk:.4f} 模式={self.mode}", flush=True)
+            print(f"[音量] 30 秒内峰值 {self.pk:.4f} 模式={self.mode}", flush=True)
             self.pk = 0.0
         if self.chunks % 600 == 0:
             print(f"[状态] 块={self.chunks} 模式={self.mode}", flush=True)
@@ -258,10 +217,13 @@ class Session:
         scaled = samples * VAD_GAIN
         self.vad.accept_waveform(scaled)
 
-        # 只保留最近 1 秒，用于句首补音频
+        # 环形缓冲，用于句首补音频
         self.ring.append(scaled)
         self.ring_len += len(scaled)
-        while self.ring_len - len(self.ring[0]) >= int(PREROLL_SEC * SAMPLE_RATE) and len(self.ring) > 1:
+        while (
+            self.ring_len - len(self.ring[0]) >= int(PREROLL_SEC * SAMPLE_RATE)
+            and len(self.ring) > 1
+        ):
             self.ring_len -= len(self.ring.popleft())
 
         speaking = self.vad.is_speech_detected()
@@ -293,8 +255,6 @@ class Session:
                 rest = t[i + len(w):]
                 break
         print(f"[接管] 小爱听到触发词，剩余：{rest or '(无)'}", flush=True)
-        # 不要重启 mico_aivs_lab（会让 mipns 不再读麦克风），也不要 killall miplayer（会杀掉我们自己的 TTS）。
-        # 小爱的回答走 mediaplayer，我们自己的 TTS 走 miplayer，所以反复 stop mediaplayer 是安全的。
         await self.suppress_xiaoai()
         await self.ws.send(make_request("run_shell", CHIME_CMD))
         self.mute_until = time.time() + CHIME_MUTE
@@ -305,7 +265,7 @@ class Session:
             self.wait_until = time.time() + WAIT_TIMEOUT
 
     async def suppress_xiaoai(self):
-        """接管：先停当前播放，再重启 mico_aivs_lab 把这个 dialog 整个取消，避免它接着念新回答"""
+        """停播放，再重启 mico_aivs_lab 把这轮 dialog 整个取消"""
         stop = "ubus call mediaplayer player_play_operation '{\"action\":\"stop\"}' >/dev/null 2>&1"
         try:
             await self.ws.send(make_request("run_shell", stop))
@@ -326,7 +286,6 @@ class Session:
         text = transcribe(audio)
         if not text:
             return
-        t = clean(text)
         print(f"[听到] {text} ({audio.size / SAMPLE_RATE:.1f}s)", flush=True)
 
         if self.mode == "waiting":
@@ -349,26 +308,18 @@ class Session:
 
     async def answer(self, text):
         print(f"[提问] {text}", flush=True)
-        self.history.append({"role": "user", "content": text})
-        self.history = self.history[-12:]
-        extra = ""
-        if any(k in text for k in WEATHER_KEYWORDS):
-            w = await weather_context()
-            if w:
-                extra = f"下面是本地实时天气数据，回答时直接用它，不要再说查不到：{w}"
-                print(f"[天气] {w}", flush=True)
         t0 = time.time()
-        try:
-            reply = await chat(self.history, extra)
-        except Exception as e:
-            print(f"[对话失败] {e}", flush=True)
-            await self.say("我这边连不上大脑了，稍后再试", 2.0)
+        reply, err = await ask_pi(text)
+        if not reply:
+            print(f"[对话失败] {err}", flush=True)
+            await self.say("我这边卡住了，等下再试", 2.0)
             return
         cost = time.time() - t0
+        reply = clean_reply(reply)
         print(f"[回答 {cost:.1f}s] {reply}", flush=True)
-        self.history.append({"role": "assistant", "content": reply})
-        reply = re.sub(r"[*#`_>]+", "", reply)
-        reply = re.sub(r"\s+", " ", reply).strip()[:180]
+        if not reply:
+            await self.say("我没想好怎么回答", 1.5)
+            return
         await self.say(reply, 0.45 * len(reply) + 1.5)
 
     async def say(self, text, speak_time):
@@ -404,7 +355,11 @@ async def handle(ws):
                     name = ev.get("event")
                     if name == "instruction":
                         ns, iname, payload = parse_instruction(ev)
-                        if ns == "SpeechRecognizer" and iname == "RecognizeResult" and payload.get("is_final"):
+                        if (
+                            ns == "SpeechRecognizer"
+                            and iname == "RecognizeResult"
+                            and payload.get("is_final")
+                        ):
                             results = payload.get("results") or []
                             text = (results[0].get("text") if results else "").strip()
                             if text:
@@ -441,6 +396,7 @@ async def handle(ws):
 
 
 async def main():
+    print(f"Pi: {PI_BIN} · session={PI_SESSION} · model={PI_MODEL}", flush=True)
     async with websockets.serve(handle, "0.0.0.0", 4399, max_size=None):
         print("监听 ws://0.0.0.0:4399", flush=True)
         await asyncio.Future()
